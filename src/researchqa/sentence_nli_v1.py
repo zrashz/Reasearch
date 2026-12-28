@@ -59,7 +59,10 @@ def select_span(claim, paragraph):
             'caution_spans':relevant_cautions(claim, spans, i),
             'selection_method':'maximum lexical claim coverage, source-order tie break; before NLI'}
 
-def check_text(claim, cited, score):
+def check_text(claim, cited, score, anchor_policy='all'):
+    """anchor_policy 'all': every cited source must support (original rule).
+    'any': one cited source must support and no cited source may contradict."""
+    if anchor_policy not in ('all','any'):raise ValueError('Unknown anchor policy')
     records=[]
     if background(claim):
         return {'label':'Insufficient Evidence','reason':'Background-only wording; finding selection unavailable',
@@ -67,6 +70,9 @@ def check_text(claim, cited, score):
     for eid,entry in cited.items():
         paragraph=entry['text']; selected=select_span(claim,paragraph)
         if selected is None:
+            if anchor_policy=='any':
+                records.append({'evidence_id':eid,'supported':False,'withheld_reason':'No adequate lexical source sentence'})
+                continue
             return {'label':'Insufficient Evidence','reason':'No adequate lexical source sentence; scope unresolved',
                     'scores':records,'scientific_approval':False,'scope_verified':False}
         sentence_score=score(selected['text'],claim)
@@ -76,14 +82,24 @@ def check_text(claim, cited, score):
                 'context_scores':context_score,'paragraph_scores':full_score}
         records.append(record)
         if any(x is None for x in (sentence_score,context_score,full_score)):
-            record['supported']=False;record['withheld_reason']='Context exceeds 512 tokens; no silent truncation'
+            record['supported']=False;record['unchecked']=True;record['withheld_reason']='Context exceeds 512 tokens; no silent truncation'
             continue
         contradicted=any(s.get('contradiction',0)>=.9 for s in (sentence_score,context_score,full_score))
         # When qualifiers occur anywhere in the source paragraph require full-context entailment too.
         caution_pass=not selected['context_caution'] or (context_score.get('entailment',0)>=.9 and full_score.get('entailment',0)>=.9)
+        record['contradicted']=contradicted
         record['supported']=sentence_score.get('entailment',0)>=.9 and not contradicted and caution_pass
         record['withheld_reason']=None if record['supported'] else 'Support, contradiction, or contextual-qualifier checks unresolved'
-    supported=bool(records) and all(r.get('supported',False) for r in records)
+    if anchor_policy=='all':
+        supported=bool(records) and all(r.get('supported',False) for r in records)
+    else:
+        supported=(any(r.get('supported',False) for r in records)
+                   and not any(r.get('contradicted',False) or r.get('unchecked',False) for r in records))
+    scored=any('uncalibrated_scores' in r for r in records)
     return {'label':'Supported' if supported else 'Insufficient Evidence',
-            'reason':'Development sentence entailment with context checks; uncalibrated, not scientific approval',
+            'reason':'Development sentence entailment with context checks; uncalibrated, not scientific approval'
+                     if scored else 'No adequate lexical source sentence; scope unresolved',
+            'anchor_policy':anchor_policy,
+            'supporting_ids':[r['evidence_id'] for r in records if r.get('supported')],
+            'unsupporting_ids':[r['evidence_id'] for r in records if not r.get('supported')],
             'scores':records,'scientific_approval':False,'scope_verified':False,'independently_verified':False}

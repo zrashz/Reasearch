@@ -8,6 +8,10 @@ def write(path,obj):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     with path.open('x',encoding='utf-8') as f:json.dump(obj,f,indent=2,ensure_ascii=False)
 
+def peak_memory(torch):
+    return {'peak_allocated_bytes':torch.cuda.max_memory_allocated(),'peak_reserved_bytes':torch.cuda.max_memory_reserved(),
+            'scope':'GPU only, during this stage, including already loaded model weights'}
+
 def load_case(case,conditions,source_xml=None):
     case=Path(case).resolve();manifest=json.loads((case/'manifest.json').read_text());rows={};rid=manifest['record_id']
     for c in ('E1','E2','E3'):
@@ -36,7 +40,7 @@ def load_case(case,conditions,source_xml=None):
     if xml is None or sha(xml)!=manifest['source_xml_sha256']:raise ValueError('Source XML unavailable/changed')
     return rid,rows,manifest,xml
 
-def select(rows,title,news_body=None):
+def select(rows,title,news_body=None,scorer_factory=None,scorer_name=None):
     terms=set(__import__('re').findall(r'[a-z]{4,}',title.lower()))
     def score(row):
         labels=' '.join(map(str,row.get('section_path',[]))).lower()
@@ -49,7 +53,7 @@ def select(rows,title,news_body=None):
             if len(chosen)<6 and size+len(r['text'])<=12000:chosen.append(r);size+=len(r['text'])
     else:
         from researchqa.news_coverage_v1 import retrieve_prose
-        chosen,news_audit=retrieve_prose(prose,title,news_body,'full_news')
+        chosen,news_audit=retrieve_prose(prose,title,news_body,'full_news',scorer_factory=scorer_factory,scorer_name=scorer_name)
         size=sum(len(r['text']) for r in chosen)
     for modality,limit in [('table',3),('chart',2)]:
         count=0
@@ -65,7 +69,7 @@ def select(rows,title,news_body=None):
 def main():
     p=argparse.ArgumentParser();p.add_argument('--project',required=True);p.add_argument('--metadata',required=True);p.add_argument('--output',required=True)
     g=p.add_mutually_exclusive_group(required=True);g.add_argument('--case');g.add_argument('--cases-root')
-    p.add_argument('--source-xml');p.add_argument('--conditions',default='E2');p.add_argument('--limit',type=int,default=1);p.add_argument('--audit-only',action='store_true');p.add_argument('--news-bodies');a=p.parse_args()
+    p.add_argument('--source-xml');p.add_argument('--conditions',default='E2');p.add_argument('--limit',type=int,default=1);p.add_argument('--audit-only',action='store_true');p.add_argument('--news-bodies');p.add_argument('--retriever',choices=['lexical','sentence-t5'],default='lexical');p.add_argument('--anchor-policy',choices=['all','any'],default='all');a=p.parse_args()
     project=Path(a.project).resolve();sys.path.insert(0,str(project/'src'));sys.path.insert(0,str(project))
     from researchqa.scinews_stages_v1 import run_condition
     conditions=a.conditions.split(',')
@@ -75,6 +79,7 @@ def main():
     paths=[Path(a.case)] if a.case else sorted(p for p in Path(a.cases_root).iterdir() if p.is_dir() and (p/'manifest.json').exists())[:a.limit]
     if not paths:raise ValueError('No cases found')
     with Path(a.metadata).open(encoding='utf-8',newline='') as f:metadata={r['record_id']:r for r in csv.DictReader(f)}
+    if a.retriever!='lexical' and not a.news_bodies:raise ValueError('--retriever sentence-t5 needs --news-bodies')
     bodies={}
     if a.news_bodies:
         for line in Path(a.news_bodies).read_text(encoding='utf-8').splitlines():
@@ -86,9 +91,9 @@ def main():
         if a.news_bodies and not bodies.get(rid,'').strip():raise ValueError('No news body for '+rid)
         cases.append((path,rid,rows,m,xml,metadata[rid]['news_title']))
     out=Path(a.output);out.mkdir(parents=True,exist_ok=False)
-    code_names=['run_gpu_development_v1.py','src/researchqa/gpu_backend_v1.py','src/researchqa/scinews_stages_v1.py','src/researchqa/scope_stage_backend_v1.py','connected_claim_runner_v1.py','src/researchqa/scope_guard_v1.py','src/researchqa/sentence_nli_v1.py','src/researchqa/conformer_table_v1.py','src/researchqa/news_coverage_v1.py']
+    code_names=['run_gpu_development_v1.py','src/researchqa/gpu_backend_v1.py','src/researchqa/scinews_stages_v1.py','src/researchqa/scope_stage_backend_v1.py','connected_claim_runner_v1.py','src/researchqa/scope_guard_v1.py','src/researchqa/sentence_nli_v1.py','src/researchqa/conformer_table_v1.py','src/researchqa/news_coverage_v1.py','src/researchqa/embedding_retrieval_v1.py']
     identity={'purpose':'GPU candidate development; not final experiments','record_ids':[c[1] for c in cases],
-              'conditions':conditions,'metadata_sha256':sha(a.metadata),'news_bodies_sha256':sha(a.news_bodies) if a.news_bodies else None,'code_sha256':{n:sha(project/n) for n in code_names},'audit_only':a.audit_only}
+              'conditions':conditions,'metadata_sha256':sha(a.metadata),'news_bodies_sha256':sha(a.news_bodies) if a.news_bodies else None,'code_sha256':{n:sha(project/n) for n in code_names},'audit_only':a.audit_only,'retriever':a.retriever,'anchor_policy':a.anchor_policy}
     write(out/'identity.json',identity)
     if a.audit_only:
         write(out/'audit.json',{'cases':len(cases),'conditions':conditions,'evidence_and_images_checked':True,'model_calls':0,'eligibility_confirmed':False});print('Audit passed; no models loaded.');return
@@ -106,7 +111,12 @@ def main():
         revision=model_info(MODEL).sha;write(pin,{'model_id':MODEL,'revision':revision,'purpose':'Development candidate, not final model selection'})
     # Selected studies become development exposures, never silently move to held-out test.
     write(out/'development_exposed_record_ids.json',[c[1] for c in cases])
-    try:backend=GPUBackend(revision)
+    scorer_factory=scorer_name=None
+    if a.retriever=='sentence-t5':
+        from researchqa.embedding_retrieval_v1 import load_sentence_t5
+        scorer_factory,scorer_name,embedding_config=load_sentence_t5(project)
+        write(out/'retriever.json',embedding_config)
+    try:backend=GPUBackend(revision,a.anchor_policy)
     except Exception as e:
         write(out/'run_summary.json',{'status':'backend_load_failed','error':type(e).__name__+': '+str(e),'new_model_calls':0,'full_research_completed':False});raise
     write(out/'backend.json',backend.config)
@@ -114,7 +124,7 @@ def main():
     for path,rid,rows,m,xml,title in cases:
         for condition in conditions:
             target=out/rid.replace(':','_')/condition;target.mkdir(parents=True)
-            selected,retrieval=select(rows[condition],title,bodies[rid] if a.news_bodies else None);write(target/'retrieved_evidence.json',selected);write(target/'retrieval.json',retrieval)
+            selected,retrieval=select(rows[condition],title,bodies[rid] if a.news_bodies else None,scorer_factory,scorer_name);write(target/'retrieved_evidence.json',selected);write(target/'retrieval.json',retrieval)
             active=backend
             # Reuse the validated, narrowly scoped numeric adapter when its sources are present.
             if rid=='train:14460' and condition in {'E2','E3'}:
@@ -124,10 +134,11 @@ def main():
             events={};outcomes={};error=None
             def save(name,call):
                 print(rid,condition,'stage:',name,flush=True);active.last_meta={'model_calls':0};started=time.perf_counter()
+                torch.cuda.reset_peak_memory_stats()
                 try:value=call()
                 except Exception as e:
-                    event={'status':'failed','error':type(e).__name__+': '+str(e),'metadata':active.last_meta,'elapsed_seconds':time.perf_counter()-started};events[name]=event;write(target/'events'/f'{name}.json',event);raise
-                event={'status':'completed','value':value,'metadata':active.last_meta,'elapsed_seconds':time.perf_counter()-started};events[name]=event;write(target/'events'/f'{name}.json',event);return value
+                    event={'status':'failed','error':type(e).__name__+': '+str(e),'metadata':active.last_meta,'elapsed_seconds':time.perf_counter()-started,'gpu_memory':peak_memory(torch)};events[name]=event;write(target/'events'/f'{name}.json',event);raise
+                event={'status':'completed','value':value,'metadata':active.last_meta,'elapsed_seconds':time.perf_counter()-started,'gpu_memory':peak_memory(torch)};events[name]=event;write(target/'events'/f'{name}.json',event);return value
             def outcome(name,value):
                 draft='draft_raw' if name in {'V0','V2'} else 'draft_pre'
                 value.update(record_id=rid,condition=condition,configuration=name,paired_draft_sha256=canonical(events[draft]['value'] if draft in events else []),
@@ -138,6 +149,7 @@ def main():
             summary={'record_id':rid,'condition':condition,'completed_configurations':list(outcomes),'error':error,
                      'new_model_calls':sum(e['metadata'].get('model_calls',0) for e in events.values()),
                      'outputs':{k:{'words':v['word_count_excluding_anchors'],'length_pass':v['within_80_120_words'],'summary':v['summary']} for k,v in outcomes.items()},
+                     'peak_gpu_bytes_allocated':max((e['gpu_memory']['peak_allocated_bytes'] for e in events.values()),default=0),
                      'full_research_completed':False,'independent_evaluation_performed':False}
             write(target/'run_summary.json',summary);results.append(summary);print(json.dumps(summary,indent=2,ensure_ascii=False),flush=True)
             if error:
