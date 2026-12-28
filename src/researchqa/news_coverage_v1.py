@@ -88,7 +88,8 @@ def head_tail_text(text, words_each=150):
 
 
 def retrieve_prose(rows, title, news_body='', policy='full_news',
-                   max_records=6, max_characters=12000, chunk_words=150):
+                   max_records=6, max_characters=12000, chunk_words=150,
+                   scorer_factory=None, scorer_name=None):
     """Return (selected rows, audit). Whole evidence records only."""
     if policy not in POLICIES:
         raise ValueError('Unknown retrieval policy: ' + policy)
@@ -97,7 +98,7 @@ def retrieve_prose(rows, title, news_body='', policy='full_news',
     rows = sorted(rows, key=lambda r: r['evidence_id'])
     if not rows:
         return [], {'policy': policy, 'selected_ids': [], 'segments': []}
-    score = make_scorer(rows)
+    score = (scorer_factory or make_scorer)(rows)
     if policy == 'title_only':
         chunks = []
     elif policy == 'head_tail':
@@ -149,7 +150,7 @@ def retrieve_prose(rows, title, news_body='', policy='full_news',
     seen_words = sum(len(c.split()) for c in chunks)
     return chosen, {
         'policy': policy,
-        'scorer': 'lexical BM25-style development scorer; not final embeddings',
+        'scorer': scorer_name or 'lexical BM25-style development scorer; not final embeddings',
         'news_words': words,
         'news_words_used_for_retrieval': seen_words,
         'news_fraction_used': round(seen_words / words, 4) if words else 0.0,
