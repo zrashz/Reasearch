@@ -36,30 +36,36 @@ def load_case(case,conditions,source_xml=None):
     if xml is None or sha(xml)!=manifest['source_xml_sha256']:raise ValueError('Source XML unavailable/changed')
     return rid,rows,manifest,xml
 
-def select(rows,title):
+def select(rows,title,news_body=None):
     terms=set(__import__('re').findall(r'[a-z]{4,}',title.lower()))
     def score(row):
         labels=' '.join(map(str,row.get('section_path',[]))).lower()
         priority=0 if any(t in labels for t in ['results','findings','conclusions','discussion']) else 1 if row.get('source_kind')=='Abstract' else 2
         return priority,-sum(row['text'].lower().count(t) for t in terms),row['evidence_id']
     prose=sorted([r for r in rows if r.get('modality')=='prose'],key=score)
-    chosen=[];size=0
-    for r in prose:
-        if len(chosen)<6 and size+len(r['text'])<=12000:chosen.append(r);size+=len(r['text'])
+    chosen=[];size=0;news_audit=None
+    if news_body is None:
+        for r in prose:
+            if len(chosen)<6 and size+len(r['text'])<=12000:chosen.append(r);size+=len(r['text'])
+    else:
+        from researchqa.news_coverage_v1 import retrieve_prose
+        chosen,news_audit=retrieve_prose(prose,title,news_body,'full_news')
+        size=sum(len(r['text']) for r in chosen)
     for modality,limit in [('table',3),('chart',2)]:
         count=0
         for r in rows:
             if r.get('modality')==modality and count<limit and size+len(r['text'])<=18000:
                 chosen.append(r);size+=len(r['text']);count+=1
     if not chosen:raise ValueError('No whole evidence record fits budget')
-    return {r['evidence_id']:r for r in chosen},{'method':'results-first lexical development retrieval; not final embedding configuration',
+    return {r['evidence_id']:r for r in chosen},{'method':'results-first lexical development retrieval; not final embedding configuration' if news_audit is None else 'full-article segmented lexical development retrieval; not final embedding configuration',
+          'news_coverage':news_audit,
           'selected_ids':[r['evidence_id'] for r in chosen],'excluded_ids':[r['evidence_id'] for r in rows if r not in chosen],
           'whole_records_only':True,'max_prose':6,'max_tables':3,'max_charts':2,'max_text_characters':18000}
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--project',required=True);p.add_argument('--metadata',required=True);p.add_argument('--output',required=True)
     g=p.add_mutually_exclusive_group(required=True);g.add_argument('--case');g.add_argument('--cases-root')
-    p.add_argument('--source-xml');p.add_argument('--conditions',default='E2');p.add_argument('--limit',type=int,default=1);p.add_argument('--audit-only',action='store_true');a=p.parse_args()
+    p.add_argument('--source-xml');p.add_argument('--conditions',default='E2');p.add_argument('--limit',type=int,default=1);p.add_argument('--audit-only',action='store_true');p.add_argument('--news-bodies');a=p.parse_args()
     project=Path(a.project).resolve();sys.path.insert(0,str(project/'src'));sys.path.insert(0,str(project))
     from researchqa.scinews_stages_v1 import run_condition
     conditions=a.conditions.split(',')
@@ -69,15 +75,20 @@ def main():
     paths=[Path(a.case)] if a.case else sorted(p for p in Path(a.cases_root).iterdir() if p.is_dir() and (p/'manifest.json').exists())[:a.limit]
     if not paths:raise ValueError('No cases found')
     with Path(a.metadata).open(encoding='utf-8',newline='') as f:metadata={r['record_id']:r for r in csv.DictReader(f)}
+    bodies={}
+    if a.news_bodies:
+        for line in Path(a.news_bodies).read_text(encoding='utf-8').splitlines():
+            if line.strip():item=json.loads(line);bodies[item['record_id']]=item['news_body']
     cases=[]
     for path in paths:
         rid,rows,m,xml=load_case(path,conditions,a.source_xml)
         if rid not in metadata:raise ValueError('No news relevance metadata for '+rid)
+        if a.news_bodies and not bodies.get(rid,'').strip():raise ValueError('No news body for '+rid)
         cases.append((path,rid,rows,m,xml,metadata[rid]['news_title']))
     out=Path(a.output);out.mkdir(parents=True,exist_ok=False)
-    code_names=['run_gpu_development_v1.py','src/researchqa/gpu_backend_v1.py','src/researchqa/scinews_stages_v1.py','src/researchqa/scope_stage_backend_v1.py','connected_claim_runner_v1.py','src/researchqa/scope_guard_v1.py','src/researchqa/sentence_nli_v1.py','src/researchqa/conformer_table_v1.py']
+    code_names=['run_gpu_development_v1.py','src/researchqa/gpu_backend_v1.py','src/researchqa/scinews_stages_v1.py','src/researchqa/scope_stage_backend_v1.py','connected_claim_runner_v1.py','src/researchqa/scope_guard_v1.py','src/researchqa/sentence_nli_v1.py','src/researchqa/conformer_table_v1.py','src/researchqa/news_coverage_v1.py']
     identity={'purpose':'GPU candidate development; not final experiments','record_ids':[c[1] for c in cases],
-              'conditions':conditions,'metadata_sha256':sha(a.metadata),'code_sha256':{n:sha(project/n) for n in code_names},'audit_only':a.audit_only}
+              'conditions':conditions,'metadata_sha256':sha(a.metadata),'news_bodies_sha256':sha(a.news_bodies) if a.news_bodies else None,'code_sha256':{n:sha(project/n) for n in code_names},'audit_only':a.audit_only}
     write(out/'identity.json',identity)
     if a.audit_only:
         write(out/'audit.json',{'cases':len(cases),'conditions':conditions,'evidence_and_images_checked':True,'model_calls':0,'eligibility_confirmed':False});print('Audit passed; no models loaded.');return
@@ -103,7 +114,7 @@ def main():
     for path,rid,rows,m,xml,title in cases:
         for condition in conditions:
             target=out/rid.replace(':','_')/condition;target.mkdir(parents=True)
-            selected,retrieval=select(rows[condition],title);write(target/'retrieved_evidence.json',selected);write(target/'retrieval.json',retrieval)
+            selected,retrieval=select(rows[condition],title,bodies[rid] if a.news_bodies else None);write(target/'retrieved_evidence.json',selected);write(target/'retrieval.json',retrieval)
             active=backend
             # Reuse the validated, narrowly scoped numeric adapter when its sources are present.
             if rid=='train:14460' and condition in {'E2','E3'}:
