@@ -13,6 +13,12 @@ correction handling, and V0–V3 development execution.
 This is not a completed or independently validated research system.
 Software tests do not establish scientific accuracy.
 
+## Long news articles
+
+The whole article is used for evidence retrieval (`--news-bodies` in the GPU
+runner). See `docs/LONG_NEWS_HANDLING.md`, `docs/PHASES.md` and
+`notebooks/05_LONG_NEWS_VALIDATION.ipynb`.
+
 ## Evidence conditions
 
 | Condition | Evidence |
