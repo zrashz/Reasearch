@@ -69,7 +69,7 @@ def select(rows,title,news_body=None,scorer_factory=None,scorer_name=None):
 def main():
     p=argparse.ArgumentParser();p.add_argument('--project',required=True);p.add_argument('--metadata',required=True);p.add_argument('--output',required=True)
     g=p.add_mutually_exclusive_group(required=True);g.add_argument('--case');g.add_argument('--cases-root')
-    p.add_argument('--source-xml');p.add_argument('--conditions',default='E2');p.add_argument('--limit',type=int,default=1);p.add_argument('--audit-only',action='store_true');p.add_argument('--news-bodies');p.add_argument('--retriever',choices=['lexical','sentence-t5'],default='lexical');p.add_argument('--anchor-policy',choices=['all','any'],default='all');a=p.parse_args()
+    p.add_argument('--source-xml');p.add_argument('--conditions',default='E2');p.add_argument('--limit',type=int,default=1);p.add_argument('--audit-only',action='store_true');p.add_argument('--news-bodies');p.add_argument('--retriever',choices=['lexical','sentence-t5'],default='lexical');p.add_argument('--anchor-policy',choices=['all','any'],default='all');p.add_argument('--selection-policy',choices=['strict','two-sentence'],default='strict');a=p.parse_args()
     project=Path(a.project).resolve();sys.path.insert(0,str(project/'src'));sys.path.insert(0,str(project))
     from researchqa.scinews_stages_v1 import run_condition
     conditions=a.conditions.split(',')
@@ -93,7 +93,7 @@ def main():
     out=Path(a.output);out.mkdir(parents=True,exist_ok=False)
     code_names=['run_gpu_development_v1.py','src/researchqa/gpu_backend_v1.py','src/researchqa/scinews_stages_v1.py','src/researchqa/scope_stage_backend_v1.py','connected_claim_runner_v1.py','src/researchqa/scope_guard_v1.py','src/researchqa/sentence_nli_v1.py','src/researchqa/conformer_table_v1.py','src/researchqa/news_coverage_v1.py','src/researchqa/embedding_retrieval_v1.py']
     identity={'purpose':'GPU candidate development; not final experiments','record_ids':[c[1] for c in cases],
-              'conditions':conditions,'metadata_sha256':sha(a.metadata),'news_bodies_sha256':sha(a.news_bodies) if a.news_bodies else None,'code_sha256':{n:sha(project/n) for n in code_names},'audit_only':a.audit_only,'retriever':a.retriever,'anchor_policy':a.anchor_policy}
+              'conditions':conditions,'metadata_sha256':sha(a.metadata),'news_bodies_sha256':sha(a.news_bodies) if a.news_bodies else None,'code_sha256':{n:sha(project/n) for n in code_names},'audit_only':a.audit_only,'retriever':a.retriever,'anchor_policy':a.anchor_policy,'selection_policy':a.selection_policy}
     write(out/'identity.json',identity)
     if a.audit_only:
         write(out/'audit.json',{'cases':len(cases),'conditions':conditions,'evidence_and_images_checked':True,'model_calls':0,'eligibility_confirmed':False});print('Audit passed; no models loaded.');return
@@ -116,7 +116,7 @@ def main():
         from researchqa.embedding_retrieval_v1 import load_sentence_t5
         scorer_factory,scorer_name,embedding_config=load_sentence_t5(project)
         write(out/'retriever.json',embedding_config)
-    try:backend=GPUBackend(revision,a.anchor_policy)
+    try:backend=GPUBackend(revision,a.anchor_policy,a.selection_policy)
     except Exception as e:
         write(out/'run_summary.json',{'status':'backend_load_failed','error':type(e).__name__+': '+str(e),'new_model_calls':0,'full_research_completed':False});raise
     write(out/'backend.json',backend.config)
