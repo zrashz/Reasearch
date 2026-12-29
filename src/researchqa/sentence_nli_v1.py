@@ -38,7 +38,21 @@ def relevant_cautions(claim, spans, selected_index):
     return found
 
 
-def select_span(claim, paragraph):
+def stem(word):
+    """Very small suffix stripper so 'increases' and 'increased' match."""
+    for suffix in ('ing', 'ed', 'es', 's'):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 4:
+            word = word[:-len(suffix)]
+            break
+    return word[:-1] if word.endswith('e') and len(word) > 4 else word
+
+
+def select_span(claim, paragraph, selection_policy='strict'):
+    """'strict': one sentence, exact words (original rule).
+    'two-sentence': word forms matched and a second sentence may be added.
+    Both need 60% claim coverage and never use an NLI score to select."""
+    if selection_policy not in ('strict','two-sentence'):raise ValueError('Unknown selection policy')
+    words=terms if selection_policy=='strict' else (lambda text:{stem(w) for w in terms(text)})
     # Source offsets are exact. No NLI score participates in selection.
     bounds=[0]+[m.end() for m in re.finditer(r"(?<=[.!?])\s+(?=[A-Z])", paragraph)]+[len(paragraph)]
     spans=[]
@@ -46,20 +60,34 @@ def select_span(claim, paragraph):
         raw=paragraph[start:end]; left=len(raw)-len(raw.lstrip()); right=len(raw.rstrip())
         if raw.strip():spans.append({'start':start+left,'end':start+right,'text':raw.strip()})
     if not spans:return None
-    query=terms(claim)
+    query=words(claim)
     if not query:return None
-    ranked=sorted(enumerate(spans),key=lambda p:(-len(query & terms(p[1]['text']))/len(query),p[0]))
-    i,chosen=ranked[0]; coverage=len(query & terms(chosen['text']))/len(query)
+    ranked=sorted(enumerate(spans),key=lambda p:(-len(query & words(p[1]['text']))/len(query),p[0]))
+    i,chosen=ranked[0]; found=query & words(chosen['text']); coverage=len(found)/len(query)
+    picked=[i]
+    # Add a second sentence only if one is not enough and it brings two or more new claim words.
+    if selection_policy=='two-sentence' and coverage < .60 and len(spans)>1:
+        j=max((k for k in range(len(spans)) if k!=i),key=lambda k:(len((query-found) & words(spans[k]['text'])),-k))
+        extra=(query-found) & words(spans[j]['text'])
+        if len(extra)>=2:
+            picked=sorted([i,j]); coverage=len(found|extra)/len(query)
     # Conservative lexical prerequisite, not semantic scope validation.
     if coverage < .60:return None
-    neighbors=spans[max(0,i-1):min(len(spans),i+2)]
+    neighbors=spans[max(0,picked[0]-1):min(len(spans),picked[-1]+2)]
+    cautions=[]
+    for k in picked:
+        cautions+=[c for c in relevant_cautions(claim, spans, k) if c not in cautions]
+    if len(picked)>1:
+        chosen={'start':spans[picked[0]]['start'],'end':spans[picked[-1]]['end'],
+                'text':' '.join(spans[k]['text'] for k in picked),'parts':[spans[k] for k in picked]}
     return {**chosen,'lexical_coverage':coverage,'context_start':neighbors[0]['start'],
             'context_end':neighbors[-1]['end'],'context':paragraph[neighbors[0]['start']:neighbors[-1]['end']],
-            'context_caution':bool(relevant_cautions(claim, spans, i)),
-            'caution_spans':relevant_cautions(claim, spans, i),
+            'context_caution':bool(cautions),
+            'caution_spans':cautions,
+            'selection_policy':selection_policy,
             'selection_method':'maximum lexical claim coverage, source-order tie break; before NLI'}
 
-def check_text(claim, cited, score, anchor_policy='all'):
+def check_text(claim, cited, score, anchor_policy='all', selection_policy='strict'):
     """anchor_policy 'all': every cited source must support (original rule).
     'any': one cited source must support and no cited source may contradict."""
     if anchor_policy not in ('all','any'):raise ValueError('Unknown anchor policy')
@@ -68,7 +96,7 @@ def check_text(claim, cited, score, anchor_policy='all'):
         return {'label':'Insufficient Evidence','reason':'Background-only wording; finding selection unavailable',
                 'scores':records,'scientific_approval':False,'scope_verified':False}
     for eid,entry in cited.items():
-        paragraph=entry['text']; selected=select_span(claim,paragraph)
+        paragraph=entry['text']; selected=select_span(claim,paragraph,selection_policy)
         if selected is None:
             if anchor_policy=='any':
                 records.append({'evidence_id':eid,'supported':False,'withheld_reason':'No adequate lexical source sentence'})
