@@ -1,6 +1,7 @@
 """GPU multimodal development backend. Model predictions are not independent gold."""
 import json,re,time
 from researchqa.sentence_nli_v1 import check_text, background
+from researchqa.numeric_sentence_v1 import check_numeric_text
 from researchqa.conformer_table_v1 import verify as table_verify, correction as table_correction, prepare as table_prepare, TEMPLATE as TABLE_TEMPLATE
 MODEL='Qwen/Qwen2.5-VL-3B-Instruct'
 NLI='cross-encoder/nli-deberta-v3-small'
@@ -31,9 +32,12 @@ def exact_source_sentence(claim,premise):
     return claim.strip() in [part.strip() for part in parts]
 
 class GPUBackend:
-    def __init__(self,revision,anchor_policy='all',selection_policy='strict'):
+    numeric_policy='withhold'
+    def __init__(self,revision,anchor_policy='all',selection_policy='strict',numeric_policy='withhold'):
         self.anchor_policy=anchor_policy
         self.selection_policy=selection_policy
+        if numeric_policy not in ('withhold','sentence'):raise ValueError('Unknown numeric policy')
+        self.numeric_policy=numeric_policy
         import torch,transformers
         from transformers import AutoProcessor,Qwen2_5_VLForConditionalGeneration,AutoTokenizer,AutoModelForSequenceClassification
         if not torch.cuda.is_available():raise RuntimeError('CUDA GPU required; no CPU fallback or silent model replacement')
@@ -47,7 +51,7 @@ class GPUBackend:
                      'torch_version':torch.__version__,'transformers_version':transformers.__version__,
                      'extraction_version':'prose-first-separate-chart-v1','verification_version':'sentence-context-and-conformer-table-v3','writer_version':'source-detail-writer-v2','sentence_selection_before_nli':True,
                      'background_filter':'narrow important-role wording plus extraction instruction; incomplete',
-                     'anchor_policy':anchor_policy,'selection_policy':selection_policy,'nli_model':NLI,'nli_revision':NLI_REV,'nli_threshold':0.9,'threshold_calibrated':False,
+                     'anchor_policy':anchor_policy,'selection_policy':selection_policy,'numeric_policy':numeric_policy,'nli_model':NLI,'nli_revision':NLI_REV,'nli_threshold':0.9,'threshold_calibrated':False,
                      'image_max_pixels':512*28*28,'max_input_tokens':7500,'max_output_tokens':512,
                      'visual_verifier':'same VLM as writer; correlated errors possible; unvalidated',
                      'numerical_policy':'exact source-span support or installed source-specific adapter; otherwise withhold',
@@ -141,7 +145,9 @@ class GPUBackend:
         if bound is not None:
             self.last_meta={'model_calls':0,'numeric_adapter':'restricted conformer RMSD table v1','decision_details':bound}
             return bound
-        if numerical(item['text']):
+        prose_only=all(r.get('modality')=='prose' for r in cited.values())
+        numeric=numerical(item['text'])
+        if numeric and not (self.numeric_policy=='sentence' and prose_only):
             return {'label':'Insufficient Evidence','reason':'General numerical scope verification unavailable; no approval from number presence alone','scientific_approval':False}
         if any(r.get('modality')!='prose' for r in cited.values()):
             response=self.ask('Return one JSON object with only key decision. Its value must contain exactly label, reason, evidence_ids. '
@@ -163,7 +169,8 @@ class GPUBackend:
             labels={str(self.nli.config.id2label[i]).lower():v for i,v in enumerate(prob)}
             if set(labels)!={'contradiction','entailment','neutral'}:raise ValueError('Unexpected NLI labels')
             return labels
-        result=check_text(item['text'],cited,score,self.anchor_policy,self.selection_policy)
+        checker=check_numeric_text if numeric else check_text
+        result=checker(item['text'],cited,score,self.anchor_policy,self.selection_policy)
         self.last_meta={'model_calls':calls,'scores':result['scores'],
                         'extraction_version':'prose-first-separate-chart-v1','verification_version':'sentence-context-and-conformer-table-v3','writer_version':'source-detail-writer-v2'}
         return result

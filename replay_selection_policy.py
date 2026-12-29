@@ -17,7 +17,7 @@ from researchqa.sentence_nli_v1 import check_text
 POLICIES = ('strict', 'two-sentence')
 
 
-def saved_claims(run):
+def saved_claims(run, numeric=False):
     for condition in sorted(Path(run).glob('*/E*')):
         evidence = json.loads((condition / 'retrieved_evidence.json').read_text(encoding='utf-8'))
         events = {f.stem: json.loads(f.read_text(encoding='utf-8')) for f in (condition / 'events').glob('*.json')}
@@ -25,7 +25,7 @@ def saved_claims(run):
             if source not in events or events[source]['status'] != 'completed':
                 continue
             for i, claim in enumerate(events[source]['value']):
-                if f'{stage}_{i}_check0' not in events or numerical(claim['text']):
+                if f'{stage}_{i}_check0' not in events or numerical(claim['text']) != numeric:
                     continue
                 cited = {e: evidence[e] for e in claim['evidence_ids'] if e in evidence}
                 if cited and all(r.get('modality') == 'prose' for r in cited.values()):

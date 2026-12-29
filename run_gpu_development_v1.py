@@ -69,7 +69,7 @@ def select(rows,title,news_body=None,scorer_factory=None,scorer_name=None):
 def main():
     p=argparse.ArgumentParser();p.add_argument('--project',required=True);p.add_argument('--metadata',required=True);p.add_argument('--output',required=True)
     g=p.add_mutually_exclusive_group(required=True);g.add_argument('--case');g.add_argument('--cases-root')
-    p.add_argument('--source-xml');p.add_argument('--conditions',default='E2');p.add_argument('--limit',type=int,default=1);p.add_argument('--audit-only',action='store_true');p.add_argument('--news-bodies');p.add_argument('--retriever',choices=['lexical','sentence-t5'],default='lexical');p.add_argument('--anchor-policy',choices=['all','any'],default='all');p.add_argument('--selection-policy',choices=['strict','two-sentence'],default='strict');a=p.parse_args()
+    p.add_argument('--source-xml');p.add_argument('--conditions',default='E2');p.add_argument('--limit',type=int,default=1);p.add_argument('--audit-only',action='store_true');p.add_argument('--news-bodies');p.add_argument('--retriever',choices=['lexical','sentence-t5','hybrid'],default='lexical');p.add_argument('--anchor-policy',choices=['all','any'],default='all');p.add_argument('--selection-policy',choices=['strict','two-sentence'],default='strict');p.add_argument('--numeric-policy',choices=['withhold','sentence'],default='withhold');a=p.parse_args()
     project=Path(a.project).resolve();sys.path.insert(0,str(project/'src'));sys.path.insert(0,str(project))
     from researchqa.scinews_stages_v1 import run_condition
     conditions=a.conditions.split(',')
@@ -79,7 +79,7 @@ def main():
     paths=[Path(a.case)] if a.case else sorted(p for p in Path(a.cases_root).iterdir() if p.is_dir() and (p/'manifest.json').exists())[:a.limit]
     if not paths:raise ValueError('No cases found')
     with Path(a.metadata).open(encoding='utf-8',newline='') as f:metadata={r['record_id']:r for r in csv.DictReader(f)}
-    if a.retriever!='lexical' and not a.news_bodies:raise ValueError('--retriever sentence-t5 needs --news-bodies')
+    if a.retriever!='lexical' and not a.news_bodies:raise ValueError('--retriever sentence-t5 or hybrid needs --news-bodies')
     bodies={}
     if a.news_bodies:
         for line in Path(a.news_bodies).read_text(encoding='utf-8').splitlines():
@@ -91,9 +91,9 @@ def main():
         if a.news_bodies and not bodies.get(rid,'').strip():raise ValueError('No news body for '+rid)
         cases.append((path,rid,rows,m,xml,metadata[rid]['news_title']))
     out=Path(a.output);out.mkdir(parents=True,exist_ok=False)
-    code_names=['run_gpu_development_v1.py','src/researchqa/gpu_backend_v1.py','src/researchqa/scinews_stages_v1.py','src/researchqa/scope_stage_backend_v1.py','connected_claim_runner_v1.py','src/researchqa/scope_guard_v1.py','src/researchqa/sentence_nli_v1.py','src/researchqa/conformer_table_v1.py','src/researchqa/news_coverage_v1.py','src/researchqa/embedding_retrieval_v1.py']
+    code_names=['run_gpu_development_v1.py','src/researchqa/gpu_backend_v1.py','src/researchqa/scinews_stages_v1.py','src/researchqa/scope_stage_backend_v1.py','connected_claim_runner_v1.py','src/researchqa/scope_guard_v1.py','src/researchqa/sentence_nli_v1.py','src/researchqa/conformer_table_v1.py','src/researchqa/news_coverage_v1.py','src/researchqa/embedding_retrieval_v1.py','src/researchqa/hybrid_retrieval_v1.py','src/researchqa/numeric_sentence_v1.py']
     identity={'purpose':'GPU candidate development; not final experiments','record_ids':[c[1] for c in cases],
-              'conditions':conditions,'metadata_sha256':sha(a.metadata),'news_bodies_sha256':sha(a.news_bodies) if a.news_bodies else None,'code_sha256':{n:sha(project/n) for n in code_names},'audit_only':a.audit_only,'retriever':a.retriever,'anchor_policy':a.anchor_policy,'selection_policy':a.selection_policy}
+              'conditions':conditions,'metadata_sha256':sha(a.metadata),'news_bodies_sha256':sha(a.news_bodies) if a.news_bodies else None,'code_sha256':{n:sha(project/n) for n in code_names},'audit_only':a.audit_only,'retriever':a.retriever,'anchor_policy':a.anchor_policy,'selection_policy':a.selection_policy,'numeric_policy':a.numeric_policy}
     write(out/'identity.json',identity)
     if a.audit_only:
         write(out/'audit.json',{'cases':len(cases),'conditions':conditions,'evidence_and_images_checked':True,'model_calls':0,'eligibility_confirmed':False});print('Audit passed; no models loaded.');return
@@ -112,11 +112,16 @@ def main():
     # Selected studies become development exposures, never silently move to held-out test.
     write(out/'development_exposed_record_ids.json',[c[1] for c in cases])
     scorer_factory=scorer_name=None
-    if a.retriever=='sentence-t5':
+    if a.retriever!='lexical':
         from researchqa.embedding_retrieval_v1 import load_sentence_t5
         scorer_factory,scorer_name,embedding_config=load_sentence_t5(project)
+        if a.retriever=='hybrid':
+            from researchqa.hybrid_retrieval_v1 import make_hybrid_factory,K
+            scorer_factory=make_hybrid_factory(scorer_factory)
+            scorer_name='lexical + Sentence-T5 reciprocal rank fusion; development candidate'
+            embedding_config={**embedding_config,'fusion':'reciprocal rank','fusion_k':K}
         write(out/'retriever.json',embedding_config)
-    try:backend=GPUBackend(revision,a.anchor_policy,a.selection_policy)
+    try:backend=GPUBackend(revision,a.anchor_policy,a.selection_policy,a.numeric_policy)
     except Exception as e:
         write(out/'run_summary.json',{'status':'backend_load_failed','error':type(e).__name__+': '+str(e),'new_model_calls':0,'full_research_completed':False});raise
     write(out/'backend.json',backend.config)
